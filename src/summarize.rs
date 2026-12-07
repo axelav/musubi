@@ -3,7 +3,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Summary {
     /// A direct, confident summary of what this content is about. State facts plainly without hedging.
     pub summary: String,
@@ -182,6 +181,10 @@ impl OpenAIProvider {
         content: &str,
         custom_prompt: Option<&str>,
     ) -> Result<Summary> {
+        let mut schema = schemars::schema_for!(Summary).schema;
+        schema.object().additional_properties =
+            Some(Box::new(schemars::schema::Schema::Bool(false)));
+
         let request = serde_json::json!({
             "model": "gpt-6-luna",
             "input": summary_prompt(title, content, custom_prompt),
@@ -192,7 +195,7 @@ impl OpenAIProvider {
                     "type": "json_schema",
                     "name": "link_summary",
                     "strict": true,
-                    "schema": schemars::schema_for!(Summary).schema,
+                    "schema": schema,
                 }
             },
         });
@@ -244,6 +247,14 @@ enum OpenAIContent {
     Other,
 }
 
+// OpenAI's strict schema must not change what Anthropic's tool decoder accepts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAISummary {
+    summary: String,
+    tags: Vec<String>,
+}
+
 impl OpenAIResponse {
     fn into_summary(self) -> Result<Summary> {
         if self.status != "completed" {
@@ -280,7 +291,9 @@ impl OpenAIResponse {
         }
 
         let text = summary_text.context("OpenAI response did not contain a summary")?;
-        serde_json::from_str(&text).context("Invalid summary in OpenAI response")
+        let OpenAISummary { summary, tags } =
+            serde_json::from_str(&text).context("Invalid summary in OpenAI response")?;
+        Ok(Summary { summary, tags })
     }
 }
 

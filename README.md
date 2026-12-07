@@ -154,7 +154,7 @@ date: 2025-01-08T18:32:15-05:00
 ## Features
 
 - Automatic tracking parameter removal (utm\_\*, fbclid, etc.)
-- LLM-generated summaries using Claude or ChatGPT
+- LLM-generated summaries using Claude or OpenAI GPT-6 Luna (Claude takes precedence when both keys are configured)
 - Automatic tag generation
 - Custom prompts for tailored summaries
 - Archive mode for offline reading (saves self-contained HTML)

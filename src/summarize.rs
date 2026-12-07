@@ -85,13 +85,7 @@ impl LlmProvider for AnthropicProvider {
         content: &str,
         custom_prompt: Option<&str>,
     ) -> Result<Summary> {
-        let truncated_content = truncate_content(content, 4000);
-
-        let instruction = custom_prompt.unwrap_or("Summarize this content proportionally to its complexity. Simple or short content gets 1-2 sentences. Dense or technical content gets a longer summary that captures the key concepts, techniques, and terminology. Always include specific terms, names, and concepts someone would search for later. Focus on what makes this particular piece notable — not just what topic it covers, but what it contributes or argues.");
-        let prompt = format!(
-            "Given this webpage, generate a summary and relevant tags.\n\nInstructions for summary: {}\n\nStyle: Write with confidence and directness. State what the content IS, not what it \"appears to be\" or \"seems to discuss\". Never start with \"This webpage\", \"This article\", \"This page\", \"This piece\", \"This appears\", \"A publication titled\", or any meta-reference to the format. Never use hedging language like \"appears to\", \"seems to\", \"likely\", or \"possibly\". Just describe the subject matter itself as if you were telling someone about it in conversation.\n\nTag guidelines: Generate 3-5 broad, general-purpose tags. Prefer wide categories (e.g., 'fiction', 'design', 'programming') over narrow or niche terms (e.g., avoid 'interactive-fiction', 'ios-app', 'mobile-reading'). Tags should be lowercase, using hyphens for multi-word tags (e.g., 'open-source' not 'opensource').\n\nTitle: {}\n\nContent: {}",
-            instruction, title, truncated_content
-        );
+        let prompt = summary_prompt(title, content, custom_prompt);
 
         // Generate JSON schema from the Summary struct
         let schema = schemars::schema_for!(Summary);
@@ -148,6 +142,15 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
+fn summary_prompt(title: &str, content: &str, custom_prompt: Option<&str>) -> String {
+    let truncated_content = truncate_content(content, 4000);
+    let instruction = custom_prompt.unwrap_or("Summarize this content proportionally to its complexity. Simple or short content gets 1-2 sentences. Dense or technical content gets a longer summary that captures the key concepts, techniques, and terminology. Always include specific terms, names, and concepts someone would search for later. Focus on what makes this particular piece notable — not just what topic it covers, but what it contributes or argues.");
+    format!(
+        "Given this webpage, generate a summary and relevant tags.\n\nInstructions for summary: {}\n\nStyle: Write with confidence and directness. State what the content IS, not what it \"appears to be\" or \"seems to discuss\". Never start with \"This webpage\", \"This article\", \"This page\", \"This piece\", \"This appears\", \"A publication titled\", or any meta-reference to the format. Never use hedging language like \"appears to\", \"seems to\", \"likely\", or \"possibly\". Just describe the subject matter itself as if you were telling someone about it in conversation.\n\nTag guidelines: Generate 3-5 broad, general-purpose tags. Prefer wide categories (e.g., 'fiction', 'design', 'programming') over narrow or niche terms (e.g., avoid 'interactive-fiction', 'ios-app', 'mobile-reading'). Tags should be lowercase, using hyphens for multi-word tags (e.g., 'open-source' not 'opensource').\n\nTitle: {}\n\nContent: {}",
+        instruction, title, truncated_content
+    )
+}
+
 fn truncate_content(content: &str, max_bytes: usize) -> String {
     if content.len() <= max_bytes {
         content.to_string()
@@ -169,52 +172,129 @@ impl OpenAIProvider {
     pub fn new(api_key: String) -> Self {
         Self { api_key }
     }
+
+    fn generate_summary_at(
+        &self,
+        client: &reqwest::blocking::Client,
+        origin: &str,
+        title: &str,
+        content: &str,
+        custom_prompt: Option<&str>,
+    ) -> Result<Summary> {
+        let mut schema = schemars::schema_for!(Summary).schema;
+        schema.object().additional_properties =
+            Some(Box::new(schemars::schema::Schema::Bool(false)));
+
+        let request = serde_json::json!({
+            "model": "gpt-6-luna",
+            "input": summary_prompt(title, content, custom_prompt),
+            "reasoning": {"effort": "none"},
+            "store": false,
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "link_summary",
+                    "strict": true,
+                    "schema": schema,
+                }
+            },
+        });
+
+        let response = client
+            .post(format!("{origin}/v1/responses"))
+            .bearer_auth(&self.api_key)
+            .json(&request)
+            .send()
+            .context("Failed to send request to OpenAI API")?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(anyhow!("OpenAI API error ({status})"));
+        }
+
+        let response: OpenAIResponse =
+            response.json().context("Failed to parse OpenAI response")?;
+        response.into_summary()
+    }
 }
 
-#[derive(Serialize)]
-struct OpenAIRequest {
-    model: String,
-    messages: Vec<OpenAIMessage>,
-    functions: Vec<OpenAIFunction>,
-    function_call: OpenAIFunctionCall,
-}
-
-#[derive(Serialize)]
-struct OpenAIMessage {
-    role: String,
-    content: String,
-}
-
-#[derive(Serialize)]
-struct OpenAIFunction {
-    name: String,
-    description: String,
-    parameters: serde_json::Value,
-}
-
-#[derive(Serialize)]
-struct OpenAIFunctionCall {
-    name: String,
-}
-
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize)]
 struct OpenAIResponse {
-    choices: Vec<OpenAIChoice>,
+    status: String,
+    output: Vec<OpenAIOutput>,
 }
 
-#[derive(Deserialize, Debug)]
-struct OpenAIChoice {
-    message: OpenAIResponseMessage,
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OpenAIOutput {
+    Message {
+        role: String,
+        phase: Option<String>,
+        content: Vec<OpenAIContent>,
+    },
+    #[serde(other)]
+    Other,
 }
 
-#[derive(Deserialize, Debug)]
-struct OpenAIResponseMessage {
-    function_call: Option<OpenAIFunctionCallResponse>,
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OpenAIContent {
+    OutputText {
+        text: String,
+    },
+    Refusal,
+    #[serde(other)]
+    Other,
 }
 
-#[derive(Deserialize, Debug)]
-struct OpenAIFunctionCallResponse {
-    arguments: String,
+// OpenAI's strict schema must not change what Anthropic's tool decoder accepts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAISummary {
+    summary: String,
+    tags: Vec<String>,
+}
+
+impl OpenAIResponse {
+    fn into_summary(self) -> Result<Summary> {
+        if self.status != "completed" {
+            return Err(anyhow!(
+                "OpenAI response was not completed ({})",
+                self.status
+            ));
+        }
+
+        let mut summary_text = None;
+        for item in self.output {
+            let OpenAIOutput::Message {
+                role,
+                phase,
+                content,
+            } = item
+            else {
+                continue;
+            };
+            if role != "assistant" {
+                continue;
+            }
+            for part in content {
+                match part {
+                    OpenAIContent::Refusal => return Err(anyhow!("OpenAI refused to summarize")),
+                    OpenAIContent::OutputText { text }
+                        if matches!(phase.as_deref(), None | Some("final_answer")) =>
+                    {
+                        summary_text.get_or_insert(text);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let text = summary_text.context("OpenAI response did not contain a summary")?;
+        let OpenAISummary { summary, tags } =
+            serde_json::from_str(&text).context("Invalid summary in OpenAI response")?;
+        Ok(Summary { summary, tags })
+    }
 }
 
 impl LlmProvider for OpenAIProvider {
@@ -224,60 +304,17 @@ impl LlmProvider for OpenAIProvider {
         content: &str,
         custom_prompt: Option<&str>,
     ) -> Result<Summary> {
-        let truncated_content = truncate_content(content, 4000);
-
-        let instruction = custom_prompt.unwrap_or("Summarize this content proportionally to its complexity. Simple or short content gets 1-2 sentences. Dense or technical content gets a longer summary that captures the key concepts, techniques, and terminology. Always include specific terms, names, and concepts someone would search for later. Focus on what makes this particular piece notable — not just what topic it covers, but what it contributes or argues.");
-        let prompt = format!(
-            "Given this webpage, generate a summary and relevant tags.\n\nInstructions for summary: {}\n\nStyle: Write with confidence and directness. State what the content IS, not what it \"appears to be\" or \"seems to discuss\". Never start with \"This webpage\", \"This article\", \"This page\", \"This piece\", \"This appears\", \"A publication titled\", or any meta-reference to the format. Never use hedging language like \"appears to\", \"seems to\", \"likely\", or \"possibly\". Just describe the subject matter itself as if you were telling someone about it in conversation.\n\nTag guidelines: Generate 3-5 broad, general-purpose tags. Prefer wide categories (e.g., 'fiction', 'design', 'programming') over narrow or niche terms (e.g., avoid 'interactive-fiction', 'ios-app', 'mobile-reading'). Tags should be lowercase, using hyphens for multi-word tags (e.g., 'open-source' not 'opensource').\n\nTitle: {}\n\nContent: {}",
-            instruction, title, truncated_content
-        );
-
-        let schema = schemars::schema_for!(Summary);
-        let schema_json = serde_json::to_value(schema).context("Failed to serialize schema")?;
-
-        let client = reqwest::blocking::Client::new();
-        let request_body = OpenAIRequest {
-            model: "gpt-4o-mini".to_string(),
-            messages: vec![OpenAIMessage {
-                role: "user".to_string(),
-                content: prompt,
-            }],
-            functions: vec![OpenAIFunction {
-                name: "generate_summary".to_string(),
-                description: "Generate a summary and tags for a webpage".to_string(),
-                parameters: schema_json,
-            }],
-            function_call: OpenAIFunctionCall {
-                name: "generate_summary".to_string(),
-            },
-        };
-
-        let response = client
-            .post("https://api.openai.com/v1/chat/completions")
-            .header("Authorization", format!("Bearer {}", &self.api_key))
-            .header("content-type", "application/json")
-            .json(&request_body)
-            .send()
-            .context("Failed to send request to OpenAI API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().unwrap_or_default();
-            return Err(anyhow!("OpenAI API error ({}): {}", status, error_text));
-        }
-
-        let openai_response: OpenAIResponse =
-            response.json().context("Failed to parse OpenAI response")?;
-
-        if let Some(choice) = openai_response.choices.first() {
-            if let Some(function_call) = &choice.message.function_call {
-                let summary: Summary = serde_json::from_str(&function_call.arguments)
-                    .context("Failed to parse summary from function call")?;
-                return Ok(summary);
-            }
-        }
-
-        Err(anyhow!("No function call found in OpenAI response"))
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("Failed to build OpenAI HTTP client")?;
+        self.generate_summary_at(
+            &client,
+            "https://api.openai.com",
+            title,
+            content,
+            custom_prompt,
+        )
     }
 }
 
@@ -295,6 +332,9 @@ pub fn create_provider(
         ))
     }
 }
+
+#[cfg(test)]
+mod openai_tests;
 
 #[cfg(test)]
 mod tests {

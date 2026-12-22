@@ -173,28 +173,36 @@ impl OpenAIProvider {
 
 #[derive(Serialize)]
 struct OpenAIRequest {
-    model: String,
-    messages: Vec<OpenAIMessage>,
-    functions: Vec<OpenAIFunction>,
-    function_call: OpenAIFunctionCall,
+    model: &'static str,
+    reasoning_effort: &'static str,
+    messages: [OpenAIMessage; 1],
+    tools: [OpenAITool<OpenAIFunction>; 1],
+    tool_choice: OpenAITool<OpenAIFunctionName>,
 }
 
 #[derive(Serialize)]
 struct OpenAIMessage {
-    role: String,
+    role: &'static str,
     content: String,
 }
 
 #[derive(Serialize)]
+struct OpenAITool<T> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: T,
+}
+
+#[derive(Serialize)]
 struct OpenAIFunction {
-    name: String,
-    description: String,
+    name: &'static str,
+    description: &'static str,
     parameters: serde_json::Value,
 }
 
 #[derive(Serialize)]
-struct OpenAIFunctionCall {
-    name: String,
+struct OpenAIFunctionName {
+    name: &'static str,
 }
 
 #[derive(Deserialize, Debug)]
@@ -209,11 +217,17 @@ struct OpenAIChoice {
 
 #[derive(Deserialize, Debug)]
 struct OpenAIResponseMessage {
-    function_call: Option<OpenAIFunctionCallResponse>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAIToolCall>,
 }
 
 #[derive(Deserialize, Debug)]
-struct OpenAIFunctionCallResponse {
+struct OpenAIToolCall {
+    function: OpenAIFunctionArguments,
+}
+
+#[derive(Deserialize, Debug)]
+struct OpenAIFunctionArguments {
     arguments: String,
 }
 
@@ -236,19 +250,25 @@ impl LlmProvider for OpenAIProvider {
         let schema_json = serde_json::to_value(schema).context("Failed to serialize schema")?;
 
         let client = reqwest::blocking::Client::new();
+        const FUNCTION: &str = "generate_summary";
         let request_body = OpenAIRequest {
-            model: "gpt-4o-mini".to_string(),
-            messages: vec![OpenAIMessage {
-                role: "user".to_string(),
+            model: "gpt-6-luna",
+            reasoning_effort: "none",
+            messages: [OpenAIMessage {
+                role: "user",
                 content: prompt,
             }],
-            functions: vec![OpenAIFunction {
-                name: "generate_summary".to_string(),
-                description: "Generate a summary and tags for a webpage".to_string(),
-                parameters: schema_json,
+            tools: [OpenAITool {
+                kind: "function",
+                function: OpenAIFunction {
+                    name: FUNCTION,
+                    description: "Generate a summary and tags for a webpage",
+                    parameters: schema_json,
+                },
             }],
-            function_call: OpenAIFunctionCall {
-                name: "generate_summary".to_string(),
+            tool_choice: OpenAITool {
+                kind: "function",
+                function: OpenAIFunctionName { name: FUNCTION },
             },
         };
 
@@ -269,15 +289,13 @@ impl LlmProvider for OpenAIProvider {
         let openai_response: OpenAIResponse =
             response.json().context("Failed to parse OpenAI response")?;
 
-        if let Some(choice) = openai_response.choices.first() {
-            if let Some(function_call) = &choice.message.function_call {
-                let summary: Summary = serde_json::from_str(&function_call.arguments)
-                    .context("Failed to parse summary from function call")?;
-                return Ok(summary);
-            }
-        }
-
-        Err(anyhow!("No function call found in OpenAI response"))
+        let call = openai_response
+            .choices
+            .first()
+            .and_then(|choice| choice.message.tool_calls.first())
+            .context("No function call found in OpenAI response")?;
+        serde_json::from_str(&call.function.arguments)
+            .context("Failed to parse summary from function call")
     }
 }
 
